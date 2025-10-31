@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+  <title>Costume Face (rear/front)</title>
+  <style>
+    html,body{margin:0;height:100%;overflow:hidden;background:#000}
+    #wrap{position:fixed;inset:0}
+    video#v{
+      position:absolute;inset:0;width:100%;height:100%;object-fit:cover;
+      transform:scaleX(-1); /* фронталка — зеркало; для задней отключим через JS */
+      background:#000;
+    }
+    #mask{
+      position:absolute;left:50%;top:50%;
+      transform:translate(-50%,-50%) scale(1) scaleX(-1); /* под фронталку; для задней отключим */
+      transform-origin:center center; pointer-events:none; will-change:transform;
+    }
+    .hint{position:fixed;left:0;right:0;bottom:10px;color:#fff;text-align:center;
+      font:14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,Arial;opacity:.9}
+    .err{position:fixed;left:0;right:0;top:0;background:#b00020;color:#fff;padding:8px;display:none;text-align:center}
+    .switch{
+      position:fixed; right:10px; bottom:10px; z-index:10;
+      background:rgba(0,0,0,.5); color:#fff; border:1px solid rgba(255,255,255,.4);
+      padding:8px 12px; border-radius:8px; font:14px system-ui; backdrop-filter: blur(6px);
+    }
+  </style>
+</head>
+<body>
+  <div class="err" id="err"></div>
+  <div id="wrap">
+    <video id="v" autoplay playsinline muted></video>
+    <img id="mask" src="./mask.png" alt="mask" />
+  </div>
+  <button id="btn" class="switch">🔁 Камера</button>
+  <div class="hint">Разреши камеру. Держи лицо в кадре — костюм «пришьётся» к голове.</div>
+
+  <!-- MediaPipe FaceMesh -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+
+  <script>
+    const errEl = document.getElementById('err');
+    const video = document.getElementById('v');
+    const maskEl = document.getElementById('mask');
+    const btn = document.getElementById('btn');
+
+    // Подгонка маски
+    const WIDTH_K = 1.75;
+    const Y_OFFSET = 0.08;
+
+    // состояние
+    let side = (new URLSearchParams(location.search).get('cam') === 'back') ? 'back' : 'front';
+    let stream;
+    let cameraRunner;
+
+    // FaceMesh
+    const faceMesh = new FaceMesh.FaceMesh({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
+    });
+    faceMesh.setOptions({
+      maxNumFaces: 1, refineLandmarks: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5
+    });
+    faceMesh.onResults(onResults);
+
+    // запуск
+    start(side);
+
+    btn.onclick = async () => {
+      side = (side === 'front') ? 'back' : 'front';
+      await start(side);
+    };
+
+    async function start(which){
+      // остановим прошлый поток
+      if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+      if (cameraRunner) { try { cameraRunner.stop(); } catch(_){} cameraRunner = null; }
+
+      // выставим зеркалирование под выбранную камеру
+      const mirrored = (which === 'front');
+      video.style.transform = mirrored ? 'scaleX(-1)' : 'none';
+      // для маски зеркалим так же, чтобы совпало с видео
+      maskEl.dataset.mirrored = mirrored ? '1' : '0';
+
+      // пробуем запросить нужную камеру
+      const constraints = {
+        video: { facingMode: (which === 'back') ? { exact: 'environment' } : 'user' },
+        audio: false
+      };
+
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+      } catch(e){
+        // fallback: иногда iOS игнорит exact. Поищем устройство вручную.
+        try {
+          // нужно иметь хоть одно разрешение, поэтому запросим любое
+          const tmp = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+          tmp.getTracks().forEach(t=>t.stop());
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const vids = devices.filter(d => d.kind === 'videoinput');
+          const back = vids.find(d => /back|rear|environment/i.test(d.label)) || vids[vids.length-1];
+          if (!back) throw new Error('Не нашли видеокамеру');
+          stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId: back.deviceId }, audio: false });
+        } catch(err){
+          errEl.textContent = 'Нет доступа к камере: ' + err.message;
+          errEl.style.display = 'block';
+          return;
+        }
+      }
+
+      video.srcObject = stream;
+      await video.play().catch(()=>{});
+
+      // камера для MediaPipe (устойчиво на iOS)
+      cameraRunner = new CameraUtils.Camera(video, {
+        onFrame: async () => { await faceMesh.send({ image: video }); },
+        width: 720, height: 1280
+      });
+      cameraRunner.start();
+    }
+
+    function onResults(res){
+      if (!res.multiFaceLandmarks || !res.multiFaceLandmarks.length) return;
+      const lm = res.multiFaceLandmarks[0];
+      const nose = lm[1], L = lm[234], R = lm[454];
+
+      const vw = video.clientWidth, vh = video.clientHeight;
+      const toPx = (p) => ({ x: p.x * vw, y: p.y * vh });
+
+      const Pn = toPx(nose), Pl = toPx(L), Pr = toPx(R);
+      const headW = Math.hypot(Pr.x - Pl.x, Pr.y - Pl.y);
+
+      const maskW = headW * WIDTH_K;
+      const ar = (maskEl.naturalWidth && maskEl.naturalHeight) ? (maskEl.naturalWidth / maskEl.naturalHeight) : 1;
+      const maskH = maskW / ar;
+      const y = Pn.y + maskH * Y_OFFSET;
+
+      // зеркалим маску только если видео зеркальное (фронталка)
+      const mirror = (maskEl.dataset.mirrored === '1') ? ' scaleX(-1)' : '';
+      maskEl.style.width = maskW + 'px';
+      maskEl.style.height = 'auto';
+      maskEl.style.transform = `translate(${Pn.x - maskW/2}px, ${y - maskH/2}px)${mirror}`;
+    }
+  </script>
+</body>
+</html>
